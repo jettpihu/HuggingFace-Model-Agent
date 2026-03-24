@@ -1,0 +1,6 @@
+uagents
+uagents-core
+httpx
+requests
+python-dotenv
+cosmpy
