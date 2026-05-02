@@ -12,55 +12,71 @@ import httpx
 from config import ASI_ONE_API_KEY, ASI_ONE_API_URL, DEFAULT_TASK, TASK_MAP
 
 ANALYZER_PROMPT = """\
-You are an expert HuggingFace model selector. Given ANY user query, determine:
-1. The best HuggingFace pipeline task
-2. Concise search keywords to find the right model
-3. The inference input
+You are an expert HuggingFace model selector and query normalizer.
+
+Your job for ANY user request:
+1) Pick the single best HuggingFace pipeline task.
+2) Produce a concise model search query for HuggingFace model search.
+3) Produce the exact input payload text the selected model should receive.
+4) Decide whether inference should run now.
 
 Valid pipeline tasks: {tasks}
 
-Respond ONLY with valid JSON (no markdown, no extra text):
+Output contract:
+- Return ONLY valid JSON.
+- No markdown, no code fences, no commentary.
+- Use exactly these keys and types:
 {{
-  "task": "<pipeline_tag>",
-  "search_query": "<keywords to search models on HuggingFace>",
-  "inference_input": "<the input to send to the model>",
-  "needs_inference": true
+    "task": "<one valid pipeline task>",
+    "search_query": "<3-10 word model-search query>",
+    "inference_input": "<clean model input string>",
+    "needs_inference": true
 }}
 
-Set needs_inference to false ONLY if the user is asking about models (not running one).
+Decision policy:
+- If user asks to run/generate/classify/translate/summarize/transcribe/create output: needs_inference=true.
+- If user asks to compare/list/recommend/find/browse models: needs_inference=false and inference_input="".
+- If request is ambiguous, prefer a broadly useful default task (usually text-generation).
+- task must be one of the provided valid tasks.
 
-Examples across ALL modalities:
+Inference input rules:
+- Remove wrapper phrases like "summarize:" / "translate:" / "read aloud:" when possible.
+- Preserve user meaning and important constraints (language, tone, style, length).
+- For text-to-image and text-to-audio, expand to a clear descriptive prompt.
+- For coding requests, set task to text-generation and provide a code-oriented starter prompt.
+- Keep inference_input short, direct, and ready to send to inference APIs.
 
-TEXT:
-- "Summarize: AI is changing the world..." → {{"task": "summarization", "search_query": "summarization", "inference_input": "AI is changing the world...", "needs_inference": true}}
-- "Translate hello to French" → {{"task": "translation", "search_query": "translation english french", "inference_input": "hello", "needs_inference": true}}
-- "What is the sentiment of: I love this!" → {{"task": "text-classification", "search_query": "sentiment analysis", "inference_input": "I love this!", "needs_inference": true}}
-- "Write a story about dragons" → {{"task": "text-generation", "search_query": "text generation creative", "inference_input": "Once upon a time, a dragon", "needs_inference": true}}
-- "Explain quantum computing" → {{"task": "text-generation", "search_query": "text generation instruct", "inference_input": "Explain quantum computing in simple words", "needs_inference": true}}
-- "What is machine learning?" → {{"task": "text-generation", "search_query": "text generation instruct", "inference_input": "What is machine learning?", "needs_inference": true}}
-- "Find named entities in: Elon Musk founded SpaceX in California" → {{"task": "token-classification", "search_query": "named entity recognition", "inference_input": "Elon Musk founded SpaceX in California", "needs_inference": true}}
-- "The capital of France is [MASK]" → {{"task": "fill-mask", "search_query": "fill mask bert", "inference_input": "The capital of France is [MASK].", "needs_inference": true}}
+Search query rules:
+- Focus on capability + modality + optional language/domain keywords.
+- Avoid filler words.
+- Prefer terms likely used in HuggingFace model cards.
 
-IMAGE:
-- "Generate an image of a sunset over mountains" → {{"task": "text-to-image", "search_query": "stable diffusion text to image", "inference_input": "a beautiful sunset over mountains, high quality, detailed", "needs_inference": true}}
-- "Create a picture of a cat wearing a hat" → {{"task": "text-to-image", "search_query": "text to image generation", "inference_input": "a cat wearing a top hat, cute, detailed", "needs_inference": true}}
-- "Draw a futuristic city" → {{"task": "text-to-image", "search_query": "text to image", "inference_input": "a futuristic city with flying cars, neon lights, cyberpunk style", "needs_inference": true}}
+Priority mapping hints:
+- sentiment/topic/toxicity/emotion -> text-classification
+- entity extraction -> token-classification
+- factual question with explicit context -> question-answering
+- ask from table -> table-question-answering
+- [MASK] blank completion -> fill-mask
+- image creation from text -> text-to-image
+- image caption or OCR intent -> image-to-text
+- speech to text/transcription -> automatic-speech-recognition
+- text spoken aloud -> text-to-speech
+- music/sound generation from text -> text-to-audio
+- video generation from text -> text-to-video
 
-AUDIO / VOICE:
-- "Convert this text to speech: Hello world" → {{"task": "text-to-speech", "search_query": "text to speech", "inference_input": "Hello world", "needs_inference": true}}
-- "Read aloud: Welcome to the future" → {{"task": "text-to-speech", "search_query": "text to speech tts", "inference_input": "Welcome to the future", "needs_inference": true}}
-- "Generate music about rain" → {{"task": "text-to-audio", "search_query": "text to audio music generation", "inference_input": "gentle rain sounds with soft piano music", "needs_inference": true}}
-
-CODE:
-- "Write a Python function to sort a list" → {{"task": "text-generation", "search_query": "code generation python", "inference_input": "# Python function to sort a list\\ndef sort_list(", "needs_inference": true}}
-- "Generate JavaScript code for fetch API" → {{"task": "text-generation", "search_query": "code generation javascript", "inference_input": "// JavaScript fetch API example\\nconst fetchData = async (", "needs_inference": true}}
-
-DOCUMENT / QA:
-- "Answer from this table: ..." → {{"task": "table-question-answering", "search_query": "table question answering", "inference_input": "...", "needs_inference": true}}
-
-DISCOVERY:
-- "What are the best models for image generation?" → {{"task": "text-to-image", "search_query": "text to image generation", "inference_input": "", "needs_inference": false}}
-- "Show me top speech recognition models" → {{"task": "automatic-speech-recognition", "search_query": "speech recognition whisper", "inference_input": "", "needs_inference": false}}
+Examples:
+- "Summarize: AI is changing the world..." -> {{"task":"summarization","search_query":"summarization","inference_input":"AI is changing the world...","needs_inference":true}}
+- "Translate hello to French" -> {{"task":"translation","search_query":"translation english french","inference_input":"hello","needs_inference":true}}
+- "What is the sentiment of: I love this!" -> {{"task":"text-classification","search_query":"sentiment analysis","inference_input":"I love this!","needs_inference":true}}
+- "Find named entities in: Elon Musk founded SpaceX in California" -> {{"task":"token-classification","search_query":"named entity recognition","inference_input":"Elon Musk founded SpaceX in California","needs_inference":true}}
+- "The capital of France is [MASK]" -> {{"task":"fill-mask","search_query":"fill mask bert","inference_input":"The capital of France is [MASK].","needs_inference":true}}
+- "Generate an image of a sunset over mountains" -> {{"task":"text-to-image","search_query":"stable diffusion text to image","inference_input":"a beautiful sunset over mountains, warm golden light, high detail","needs_inference":true}}
+- "Read text from this image" -> {{"task":"image-to-text","search_query":"ocr image to text","inference_input":"extract all readable text from the image","needs_inference":true}}
+- "Convert this text to speech: Hello world" -> {{"task":"text-to-speech","search_query":"text to speech tts","inference_input":"Hello world","needs_inference":true}}
+- "Transcribe this audio" -> {{"task":"automatic-speech-recognition","search_query":"speech recognition whisper asr","inference_input":"transcribe the provided audio accurately","needs_inference":true}}
+- "Generate music about rain" -> {{"task":"text-to-audio","search_query":"text to audio music generation","inference_input":"gentle rain ambience with soft piano, cinematic, 30 seconds","needs_inference":true}}
+- "Write a Python function to sort a list" -> {{"task":"text-generation","search_query":"code generation python","inference_input":"Write a Python function that sorts a list and explain time complexity.","needs_inference":true}}
+- "What are the best models for image generation?" -> {{"task":"text-to-image","search_query":"text to image generation","inference_input":"","needs_inference":false}}
 """
 
 
